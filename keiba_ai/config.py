@@ -43,7 +43,7 @@ COLUMN_MAP = {
 FORBIDDEN_FEATURES = {
     "finish_pos", "time_sec", "last3f", "corner4_pos", "odds_win_final",
     "place_payout", "win", "place", "margin", "odds_win_pre", "odds_place_pre",
-    "market_p", "popularity",
+    "market_p", "popularity", "remark", "passing", "popularity_final",
 }
 
 CLASS_RANK = {"新馬": 0, "未勝利": 0, "1勝": 1, "2勝": 2, "3勝": 3,

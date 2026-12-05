@@ -76,6 +76,12 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
         df["r_l3f_rank"] = np.nan
     df["r_c4_ratio"] = df["corner4_pos"] / df["field_size"] if "corner4_pos" in df else np.nan
     df["r_good"] = (df["r_fin_ratio"] <= 0.34).astype(float)
+    # 備考の出遅れ・不利（過去走の値としてのみ使う）
+    if "remark" in df:
+        df["r_trouble"] = df["remark"].astype(str).str.contains("出遅|不利|躓|挟|落鉄|斜行").astype(float)
+        df.loc[df["remark"].isna(), "r_trouble"] = 0.0
+    else:
+        df["r_trouble"] = np.nan
     # コーナー4番手→着順の押し上げ、レースのペース×位置取り（列があるときだけ）
     df["r_gain"] = (df["corner4_pos"] - fin) / df["field_size"] if "corner4_pos" in df else np.nan
     if "race_pace_diff" in df:
@@ -154,6 +160,8 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
 
     # ---- 追加ブロック（馬ごと） ----
     df["gain_avg5"] = _hist(df, "r_gain", 5)
+    df["trouble_last"] = _hist(df, "r_trouble", 1, "last")
+    df["trouble_avg5"] = _hist(df, "r_trouble", 5)
     df["past_pace_avg5"] = _hist(df, "r_pace", 5)
     df["front_fast_avg5"] = _hist(df, "r_front_fast", 5)
     if "blinker" in df:
@@ -197,6 +205,18 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
     else:
         df["sire_surface_win"] = np.nan
         df["sire_surface_place"] = np.nan
+    if "damsire_id" in df and df["damsire_id"].notna().any():
+        df["_one"] = 1
+        ds = _prior_daily_cumsum(df, ["damsire_id", "is_dirt"], {"dw": "win", "dp": "place", "dn": "_one"})
+        df = df.drop(columns="_one").merge(ds, on=["damsire_id", "is_dirt", "date"], how="left")
+        df["damsire_surface_win"] = (df["dw"] + smoothing_m * base_win) / (df["dn"] + smoothing_m)
+        df["damsire_surface_place"] = (df["dp"] + smoothing_m * base_place) / (df["dn"] + smoothing_m)
+        df = df.drop(columns=["dw", "dp", "dn"])
+    # セリ価格・日齢（出走前に分かる静的情報）
+    if "sale_price" in df:
+        df["sale_price_log"] = np.log1p(pd.to_numeric(df["sale_price"], errors="coerce"))
+    if "birth_date" in df:
+        df["age_days"] = (df["date"] - pd.to_datetime(df["birth_date"], errors="coerce")).dt.days
 
     # ---- レース内相対化 ----
     rel_cols = ["speed_max5", "speed_avg3", "fin_ratio_avg3", "margin_avg3", "l3f_rank_avg3",
@@ -243,7 +263,8 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
         df["train_time_z"] = (df["train_time"] - g2.transform("mean")) / g2.transform("std")
     if "wt_reduction" in df:
         df["is_apprentice"] = (df["wt_reduction"] > 0).astype(int)
-    cand = ["frame", "wt_reduction", "is_apprentice", "blinker", "blinker_first", "blinker_off",
+    cand = ["trouble_last", "trouble_avg5", "sale_price_log", "age_days",
+            "damsire_surface_win", "damsire_surface_place", "frame", "wt_reduction", "is_apprentice", "blinker", "blinker_first", "blinker_off",
             "kaisai_day", "weather_rank", "course_dir", "fillies_only", "age_restrict",
             "gain_avg5", "past_pace_avg5", "front_fast_avg5",
             "owner_starts", "owner_win_rate", "owner_place_rate",

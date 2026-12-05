@@ -24,6 +24,11 @@ EXTERNAL_COLUMNS = {
     "sire_id": "各馬の父",
     "damsire_id": "各馬の母父",
     "train_time": "最終追い切りのタイム（坂路・ウッド）",
+    # tools/netkeiba_fetch.py で取得できるもの
+    "remark": "備考（出遅れ・不利など。過去走の値としてのみ使う）",
+    "sale_price": "セリ取引価格（万円）",
+    "birth_date": "生年月日",
+    "nk_horse_id": "netkeibaの馬ID",
 }
 
 
@@ -79,7 +84,7 @@ def convert_ml_dataset(path: str, include_jump: bool = False) -> pd.DataFrame:
         "race_first3f": ml["first_3f"],
         "place_payout": ml["place_payout"].fillna(0),
     })
-    for c in ["last3f", "sire_id", "damsire_id", "train_time"]:
+    for c in ["last3f", "sire_id", "damsire_id", "train_time", "remark", "sale_price", "birth_date"]:
         out[c] = np.nan
     out["odds_place_pre"] = np.nan
     return out

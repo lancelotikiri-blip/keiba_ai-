@@ -12,3 +12,6 @@ __pycache__/
 venv/
 .ipynb_checkpoints/
 .DS_Store
+
+# netkeiba取得キャッシュ（私的利用のみ。コミットしない）
+cache/

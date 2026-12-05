@@ -64,6 +64,22 @@ python run.py train --ml data/ml_dataset.csv.gz --payouts data/payouts.csv.gz \
     --external data/external.csv --out output
 ```
 
+### 2-3. netkeibaから足りない情報を取る
+
+`tools/netkeiba_fetch.py` で、上がり3F・父・母父・生年月日・セリ取引価格を取得できます。自分のPCで実行し、途中で止めても再実行すれば続きから再開します。
+
+```bash
+python tools/netkeiba_fetch.py races  --ml data/ml_dataset.csv.gz   # レースページ 約3.6万件
+python tools/netkeiba_fetch.py horses                              # 馬ページ 約5.5万頭
+python tools/netkeiba_fetch.py build  --out data/external.csv
+python run.py train --ml data/ml_dataset.csv.gz --payouts data/payouts.csv.gz --external data/external.csv
+```
+
+- 1件ごとに2〜3秒あけるため、全件で40時間前後かかります。まず `--limit 50` で試してください。
+- netkeibaの利用規約上、取得したデータは私的利用に限られます。リポジトリにコミットしない（`cache/` と `data/` は `.gitignore` 済み）、公開しない、`--delay` を短くしない。
+- 獲得賞金・通算成績は「現在」の値で未来の情報を含むため、取得しません。
+- 発走前オッズと調教タイムは、netkeibaの無料ページでは過去分が取れません（JRA-VAN等が必要）。
+
 ## 3. 学習・評価
 
 ```bash
