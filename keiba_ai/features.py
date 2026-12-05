@@ -43,15 +43,14 @@ def _rolling_window_rates(df: pd.DataFrame, key: str, days: int, m: float,
     return out
 
 
-def _hist(g: pd.core.groupby.SeriesGroupBy, n: int, how: str = "mean") -> pd.Series:
-    """馬ごとに1走前までのローリング集計。"""
-    if how == "mean":
-        return g.transform(lambda s: s.shift(1).rolling(n, min_periods=1).mean())
-    if how == "max":
-        return g.transform(lambda s: s.shift(1).rolling(n, min_periods=1).max())
+def _hist(df: pd.DataFrame, col: str, n: int, how: str = "mean") -> pd.Series:
+    """馬ごとに1走前までのローリング集計（df は horse_id, date で並んでいること）。"""
+    sh = df.groupby("horse_id", sort=False)[col].shift(1)
     if how == "last":
-        return g.shift(1)
-    raise ValueError(how)
+        return sh
+    r = sh.groupby(df["horse_id"], sort=False).rolling(n, min_periods=1)
+    r = r.mean() if how == "mean" else r.max()
+    return r.reset_index(level=0, drop=True).reindex(df.index)
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +76,14 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
         df["r_l3f_rank"] = np.nan
     df["r_c4_ratio"] = df["corner4_pos"] / df["field_size"] if "corner4_pos" in df else np.nan
     df["r_good"] = (df["r_fin_ratio"] <= 0.34).astype(float)
+    # コーナー4番手→着順の押し上げ、レースのペース×位置取り（列があるときだけ）
+    df["r_gain"] = (df["corner4_pos"] - fin) / df["field_size"] if "corner4_pos" in df else np.nan
+    if "race_pace_diff" in df:
+        df["r_pace"] = df["race_pace_diff"].clip(-6, 6)
+        df["r_front_fast"] = (1 - df["r_c4_ratio"]) * (-df["r_pace"])
+    else:
+        df["r_pace"] = np.nan
+        df["r_front_fast"] = np.nan
 
     # スピード指数：同条件（競馬場×芝ダ×距離×重馬場）の「過去」平均・標準偏差で標準化
     if "time_sec" in df:
@@ -100,14 +107,14 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
     gh = df.groupby("horse_id")
 
     # ---- 能力ブロック ----
-    df["speed_last"] = _hist(gh["r_speed"], 1, "last")
-    df["speed_max5"] = _hist(gh["r_speed"], 5, "max")
-    df["speed_avg3"] = _hist(gh["r_speed"], 3)
-    df["fin_ratio_avg3"] = _hist(gh["r_fin_ratio"], 3)
-    df["fin_ratio_last"] = _hist(gh["r_fin_ratio"], 1, "last")
-    df["margin_avg3"] = _hist(gh["r_margin"], 3)
-    df["margin_last"] = _hist(gh["r_margin"], 1, "last")
-    df["l3f_rank_avg3"] = _hist(gh["r_l3f_rank"], 3)
+    df["speed_last"] = _hist(df, "r_speed", 1, "last")
+    df["speed_max5"] = _hist(df, "r_speed", 5, "max")
+    df["speed_avg3"] = _hist(df, "r_speed", 3)
+    df["fin_ratio_avg3"] = _hist(df, "r_fin_ratio", 3)
+    df["fin_ratio_last"] = _hist(df, "r_fin_ratio", 1, "last")
+    df["margin_avg3"] = _hist(df, "r_margin", 3)
+    df["margin_last"] = _hist(df, "r_margin", 1, "last")
+    df["l3f_rank_avg3"] = _hist(df, "r_l3f_rank", 3)
     df["prev_class_rank"] = gh["class_rank"].shift(1)
     df["class_change"] = df["class_rank"] - df["prev_class_rank"]
     df["n_starts"] = gh.cumcount()
@@ -142,12 +149,21 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
     df["going_place_rate"] = (hg["r_good"].cumsum() - df["r_good"] + 0.2 * 3) / (hg.cumcount() + 3)
 
     # ---- 展開ブロック ----
-    df["front_score"] = _hist(gh["r_c4_ratio"], 5)
+    df["front_score"] = _hist(df, "r_c4_ratio", 5)
     df["prev_jockey"] = gh["jockey_id"].shift(1)
+
+    # ---- 追加ブロック（馬ごと） ----
+    df["gain_avg5"] = _hist(df, "r_gain", 5)
+    df["past_pace_avg5"] = _hist(df, "r_pace", 5)
+    df["front_fast_avg5"] = _hist(df, "r_front_fast", 5)
+    if "blinker" in df:
+        prev_b = gh["blinker"].shift(1)
+        df["blinker_first"] = ((df["blinker"] == 1) & (prev_b == 0)).astype(int)
+        df["blinker_off"] = ((df["blinker"] == 0) & (prev_b == 1)).astype(int)
 
     df = df.sort_values(["date", "race_id", "horse_number"]).reset_index(drop=True)
     gr = df.groupby("race_id")
-    df["n_front"] = gr["front_score"].transform(lambda s: (s < 0.3).sum())
+    df["n_front"] = (df["front_score"] < 0.3).astype(int).groupby(df["race_id"]).transform("sum")
     df["pace_index"] = df["n_front"] / df["field_size"]
     df["style_x_pace"] = (df["front_score"] - 0.5) * (df["pace_index"] - 0.2)
     df["post_ratio"] = df["horse_number"] / df["field_size"]
@@ -159,6 +175,10 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
     for key, prefix in [("jockey_id", "jockey"), ("trainer_id", "trainer")]:
         rates = _rolling_window_rates(df, key, 365, smoothing_m, base_win, base_place, prefix)
         df = df.merge(rates, on=[key, "date"], how="left")
+    for key, prefix in [("owner_id", "owner"), ("breeder_id", "breeder")]:
+        if key in df:
+            rates = _rolling_window_rates(df, key, 730, smoothing_m, base_win, base_place, prefix)
+            df = df.merge(rates, on=[key, "date"], how="left")
     df["jockey_change"] = ((df["prev_jockey"].notna()) & (df["prev_jockey"] != df["jockey_id"])).astype(int)
     prev_j = df[["prev_jockey", "date"]].rename(columns={"prev_jockey": "jockey_id"})
     jr = _rolling_window_rates(df, "jockey_id", 365, smoothing_m, base_win, base_place, "pj")
@@ -195,7 +215,7 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
 
     # ---- 市場（特徴量には入れない。合成・比較・買い目判定用） ----
     inv = 1 / df["odds_win_pre"]
-    df["market_p"] = inv / df.groupby("race_id")["odds_win_pre"].transform(lambda s: (1 / s).sum())
+    df["market_p"] = inv / inv.groupby(df["race_id"]).transform("sum")
     df["popularity"] = df.groupby("race_id")["odds_win_pre"].rank(method="first")
     df["course_code"] = df["course"].astype("category").cat.codes
 
@@ -218,6 +238,17 @@ def build_features(runs: pd.DataFrame, smoothing_m: float = 30.0) -> tuple[pd.Da
                        + [f"{c}_{s}" for c in ("jockey_win_rate", "trainer_win_rate") for s in ("z", "rank")],
         "pedigree": ["sire_surface_win", "sire_surface_place", "sire_surface_win_z", "sire_surface_win_rank"],
     })
+    if "train_time" in df and df["train_time"].notna().any():
+        g2 = df.groupby("race_id")["train_time"]
+        df["train_time_z"] = (df["train_time"] - g2.transform("mean")) / g2.transform("std")
+    if "wt_reduction" in df:
+        df["is_apprentice"] = (df["wt_reduction"] > 0).astype(int)
+    cand = ["frame", "wt_reduction", "is_apprentice", "blinker", "blinker_first", "blinker_off",
+            "kaisai_day", "weather_rank", "course_dir", "fillies_only", "age_restrict",
+            "gain_avg5", "past_pace_avg5", "front_fast_avg5",
+            "owner_starts", "owner_win_rate", "owner_place_rate",
+            "breeder_starts", "breeder_win_rate", "breeder_place_rate", "train_time", "train_time_z"]
+    FEATURE_BLOCKS["extra"] = [c for c in cand if c in df and df[c].notna().any()]
     if "handicap" not in df:
         df["handicap"] = 0
     feats = [c for b in FEATURE_BLOCKS.values() for c in b]

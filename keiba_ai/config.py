@@ -77,6 +77,8 @@ class StrategyB:
     min_popularity: int = 4          # 4番人気以下
     ev_threshold: float = 1.30
     max_bets_per_race: int = 3
+    wide_hole_min_pop: int = 6       # ワイドの「穴」= 6番人気以下
+    wide_mid_pop: tuple = (2, 5)     # ワイドの「中穴」= 2〜5番人気
 
 
 @dataclass

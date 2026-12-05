@@ -11,6 +11,7 @@ from . import backtest as bt
 from .config import Config
 from .evaluate import gain_vs_market_ci, plot_reliability, prob_metrics, reliability_table
 from .features import FEATURE_BLOCKS, build_features
+from .wide import PlaceOddsModel, WideOddsModel, select_wide
 from .model import (GBDT, HAS_LGB, BenterBlend, RaceCalibrator, UpsetModel, place_slots,
                     race_normalize, race_table)
 
@@ -23,9 +24,14 @@ def split(df: pd.DataFrame, cfg: Config):
     return tr, va, te
 
 
-def fit_models(tr, va, feats, cfg: Config) -> dict:
+def fit_models(tr, va, feats, cfg: Config, payouts: pd.DataFrame | None = None) -> dict:
     """学習期間でGBDT、検証期間で較正・合成・荒れ判定のしきい値を決める。"""
     art = {"features": feats}
+    # 発走前の複勝オッズが無いときは、学習期間の払戻から推定するモデルを作る
+    if tr["odds_place_pre"].isna().all():
+        art["place_odds"] = PlaceOddsModel().fit(tr)
+    if payouts is not None:
+        art["wide_odds"] = WideOddsModel().fit(tr, payouts)
     # 勝率モデル
     win = GBDT(cfg.seed).fit(tr[feats], tr["win"].values, va[feats], va["win"].values)
     q_va = race_normalize(win.predict(va[feats]), va["race_id"])
@@ -50,6 +56,10 @@ def fit_models(tr, va, feats, cfg: Config) -> dict:
 def predict(df: pd.DataFrame, art: dict) -> pd.DataFrame:
     feats = art["features"]
     out = df.copy()
+    if "place_odds" in art:
+        miss = out["odds_place_pre"].isna()
+        if miss.any():
+            out.loc[miss, "odds_place_pre"] = art["place_odds"].predict(out[miss])
     out["p_model_raw"] = race_normalize(art["win"].predict(out[feats]), out["race_id"])
     out["p_model"] = art["cal"].transform(out["p_model_raw"].values, out["race_id"])
     out["p_blend"] = art["blend"].transform(out["p_model"].values, out["market_p"].values, out["race_id"])
@@ -65,19 +75,26 @@ def predict(df: pd.DataFrame, art: dict) -> pd.DataFrame:
     return out
 
 
-def make_bets(pred: pd.DataFrame, cfg: Config) -> dict[str, pd.DataFrame]:
+def make_bets(pred: pd.DataFrame, cfg: Config, art: dict | None = None,
+              payouts: pd.DataFrame | None = None) -> dict[str, pd.DataFrame]:
     a_all = bt.select_strategy_a(pred, cfg)
     b_all = bt.select_strategy_b(pred, cfg)
     a_rt = a_all[a_all["route"] == "A"]
     b_rt = b_all[b_all["route"] == "B"]
-    combo = pd.concat([a_rt, b_rt])
-    return {
-        "戦略A（全レース）": bt.apply_staking(a_all, cfg),
-        "戦略A（荒れ判定 下位のみ）": bt.apply_staking(a_rt, cfg),
-        "戦略B（全レース）": bt.apply_staking(b_all, cfg),
-        "戦略B（荒れ判定 上位のみ）": bt.apply_staking(b_rt, cfg),
-        "使い分け（A+B）": bt.apply_staking(combo, cfg),
+    out = {
+        "戦略A 単勝（全レース）": a_all,
+        "戦略A 単勝（荒れ判定 下位のみ）": a_rt,
+        "戦略B 複勝（全レース）": b_all,
+        "戦略B 複勝（荒れ判定 上位のみ）": b_rt,
+        "使い分け（A単勝+B複勝）": pd.concat([a_rt, b_rt]),
     }
+    if payouts is not None and art is not None and "wide_odds" in art:
+        w_rt = select_wide(pred, payouts, art["wide_odds"], cfg, routes=("B",))
+        w_all = select_wide(pred, payouts, art["wide_odds"], cfg, routes=None)
+        out["戦略B ワイド（全レース）"] = w_all
+        out["戦略B ワイド（荒れ判定 上位のみ）"] = w_rt
+        out["使い分け（A単勝+Bワイド）"] = pd.concat([a_rt, w_rt])
+    return {k: bt.apply_staking(v, cfg) if len(v) else v for k, v in out.items()}
 
 
 def ablation(tr, va, feats, cfg: Config) -> pd.DataFrame:
@@ -117,13 +134,17 @@ def _has_tabulate() -> bool:
 
 
 def run(runs: pd.DataFrame, cfg: Config, outdir: str, do_ablation: bool = True,
-        synthetic: bool = False) -> dict:
+        synthetic: bool = False, payouts: pd.DataFrame | None = None,
+        notes: list[str] | None = None) -> dict:
     os.makedirs(outdir, exist_ok=True)
     df, feats = build_features(runs, cfg.smoothing_m)
     tr, va, te = split(df, cfg)
     if min(len(tr), len(va), len(te)) == 0:
         raise ValueError(f"期間に該当するデータがありません: 学習{len(tr)} 検証{len(va)} テスト{len(te)}")
-    art = fit_models(tr, va, feats, cfg)
+    dropped = [f for f in feats if tr[f].nunique(dropna=True) <= 1]   # 学習期間で空欄・一定の列は除く
+    feats = [f for f in feats if f not in dropped]
+    art = fit_models(tr, va, feats, cfg, payouts)
+    art["dropped_features"] = dropped
     pred = predict(te, art)
     pcols = {"一様分布": "p_uniform", "市場(発走前オッズ)": "market_p", "モデル(較正前)": "p_model_raw",
              "モデル(較正後)": "p_model", "合成(Benter)": "p_blend"}
@@ -133,13 +154,17 @@ def run(runs: pd.DataFrame, cfg: Config, outdir: str, do_ablation: bool = True,
     rel = reliability_table(pred["p_blend"].values, pred["win"].values)
     plot_reliability(pred, {"market": "market_p", "model(cal)": "p_model", "blend": "p_blend"},
                      os.path.join(outdir, "reliability.png"))
-    bets = make_bets(pred, cfg)
+    bets = make_bets(pred, cfg, art, payouts)
     summ = pd.DataFrame([bt.summarize(b, cfg, k) for k, b in bets.items()])
-    combo = bets["使い分け（A+B）"].copy()
-    combo["年"] = combo["date"].dt.year
-    combo["オッズ帯"] = pd.cut(combo["odds_bet_pre"], [1, 2.5, 4, 6, 10, 20, 1000])
-    by_year = bt.breakdown(combo, ["strategy", "年"])
-    by_odds = bt.breakdown(combo, ["strategy", "オッズ帯"])
+    key = "使い分け（A単勝+Bワイド）" if "使い分け（A単勝+Bワイド）" in bets else "使い分け（A単勝+B複勝）"
+    combo = bets[key].copy()
+    if combo.empty:
+        combo = pd.concat([b for b in bets.values() if len(b)]) if any(len(b) for b in bets.values()) else combo
+    if len(combo):
+        combo["年"] = pd.to_datetime(combo["date"]).dt.year
+        combo["オッズ帯"] = pd.cut(combo["odds_bet_pre"], [1, 2.5, 4, 6, 10, 20, 1000])
+    by_year = bt.breakdown(combo, ["bet_type", "年"]) if len(combo) else pd.DataFrame()
+    by_odds = bt.breakdown(combo, ["bet_type", "オッズ帯"]) if len(combo) else pd.DataFrame()
     abl = ablation(tr, va, feats, cfg) if do_ablation else pd.DataFrame()
     imp = art["win"].importance(feats).head(20)
 
@@ -155,11 +180,16 @@ def run(runs: pd.DataFrame, cfg: Config, outdir: str, do_ablation: bool = True,
     lines = ["# 競馬予測モデル 評価レポート", ""]
     if synthetic:
         lines += ["> **注意：合成データでの動作確認です。数値に実際の意味はありません。**", ""]
+    for n_ in (notes or []):
+        lines += [f"> **注意：** {n_}", ""]
+    if "place_odds" in art:
+        lines += ["> 複勝オッズは発走前の値が無いため、学習期間の払戻から単勝オッズで推定した値で判定しています。", ""]
     lines += [
         f"- 学習: {tr['date'].min():%Y-%m-%d}〜{tr['date'].max():%Y-%m-%d}（{tr['race_id'].nunique():,}レース）",
         f"- 検証: {va['date'].min():%Y-%m-%d}〜{va['date'].max():%Y-%m-%d}（{va['race_id'].nunique():,}レース）",
         f"- テスト: {te['date'].min():%Y-%m-%d}〜{te['date'].max():%Y-%m-%d}（{te['race_id'].nunique():,}レース）",
         f"- GBDT: {'LightGBM' if HAS_LGB else 'scikit-learn HistGradientBoosting（LightGBM未導入）'} / 特徴量 {len(feats)}個",
+        f"- データが無く使えなかった特徴量: {', '.join(dropped) if dropped else 'なし'}",
         f"- 合成の重み: α(モデル)={art['blend'].alpha:.3f}, β(市場)={art['blend'].beta:.3f}",
         "", "## 1. 確率の精度（テスト期間）", "", _fmt(pm), "",
         f"- モデル(較正後) − 市場 の log gain 差: {d_m:+.4f}（95%CI [{lo_m:+.4f}, {hi_m:+.4f}]）",
@@ -167,8 +197,8 @@ def run(runs: pd.DataFrame, cfg: Config, outdir: str, do_ablation: bool = True,
         "- 区間が0より上なら「市場より正確」と言える。0をまたぐうちは優位性は未確認。",
         "", "## 2. 較正（合成確率、テスト期間）", "", "![reliability](reliability.png)", "", _fmt(rel), "",
         "## 3. バックテスト（テスト期間、払戻は確定オッズ）", "", _fmt(summ), "",
-        "### 年別（使い分け）", "", _fmt(by_year), "",
-        "### オッズ帯別（使い分け）", "", _fmt(by_odds), "",
+        f"### 年別（{key}）", "", _fmt(by_year), "",
+        f"### オッズ帯別（{key}）", "", _fmt(by_odds), "",
     ]
     if not abl.empty:
         lines += ["## 4. 特徴量ブロックのアブレーション（検証期間）", "",

@@ -37,6 +37,33 @@ python run.py demo                  # 合成データで動作確認（約1分�
 - `odds_win_pre` は「発走10分前」など、実際に買える時点のオッズを入れてください。確定オッズを入れると回収率が高めに出ます。手元に無い場合は前日オッズで代用し、その旨をメモしておきます。
 - 期間は `config.py` の `Periods`（学習2015〜2022、検証2023〜2024、テスト2025〜）で変えられます。
 
+### 2-1. JRA成績PDF由来のデータ（ml_dataset）を使う場合
+
+`ml_dataset.csv.gz`（1行=1頭×1レース、217列）と `payouts.csv.gz`（全券種の払戻）をそのまま使えます。変換は `keiba_ai/adapters.py` が自動で行います（障害レースは除外）。
+
+```bash
+python run.py train --ml data/ml_dataset.csv.gz --payouts data/payouts.csv.gz --out output
+```
+
+このデータから追加で使っている情報：枠、減量騎手、ブリンカー（初着用・外し）、馬主・生産者の成績、開催何日目、天候、回り、コーナー4番手→着順の押し上げ、過去レースのペースと位置取り。払戻データでワイド（戦略B）も評価します。
+
+### 2-2. このデータに無い情報を追加する
+
+実際には存在するが、このデータに入っていない情報です。手に入ったら `race_id, horse_number` と下の列名を持つCSVを作り、`--external` で渡すと自動で結合され、特徴量に使われます。
+
+| 列名 | 内容 | 入手先の例 | 効果 |
+| --- | --- | --- | --- |
+| odds_win_pre | 発走前（購入時点）の単勝オッズ | JRA-VAN の時系列オッズ | **最重要**。無いと確定オッズで判定するため回収率が高めに出る |
+| odds_place_pre | 発走前の複勝オッズ | 同上 | 無い間は単勝オッズからの推定値で代用 |
+| last3f | 各馬の上がり3F | JRA-VAN、TARGET の成績 | 能力の重要指標（上がり順位） |
+| sire_id / damsire_id | 各馬の父・母父 | JRA-VAN の血統データ | 新馬・初ダート・距離替わりで効く |
+| train_time | 最終追い切りタイム | JRA-VAN の坂路・ウッド調教 | 状態の変化をつかむ |
+
+```bash
+python run.py train --ml data/ml_dataset.csv.gz --payouts data/payouts.csv.gz \
+    --external data/external.csv --out output
+```
+
 ## 3. 学習・評価
 
 ```bash

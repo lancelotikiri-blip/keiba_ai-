@@ -29,7 +29,10 @@ def select_strategy_a(df: pd.DataFrame, cfg: Config, pcol: str = "p_blend") -> p
 
 def select_strategy_b(df: pd.DataFrame, cfg: Config, pcol: str = "p_place") -> pd.DataFrame:
     s = cfg.strat_b
-    c = df[(df["popularity"] >= s.min_popularity) & df["odds_place_pre"].notna()].copy()
+    # 3着内なのに複勝払戻が欠けているレース（データ不備）は評価から外す
+    bad = set(df.loc[(df["place"] == 1) & (df["place_payout"] <= 0), "race_id"])
+    c = df[(df["popularity"] >= s.min_popularity) & df["odds_place_pre"].notna()
+           & ~df["race_id"].isin(bad)].copy()
     c["ev"] = c[pcol] * c["odds_place_pre"]
     c = c[c["ev"] >= s.ev_threshold]
     c = c.sort_values(["race_id", "ev"], ascending=[True, False]).groupby("race_id").head(s.max_bets_per_race)
