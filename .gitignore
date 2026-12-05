@@ -1,0 +1,14 @@
+# データ・成果物（JRA-VAN等のデータは再配布不可のためコミットしない）
+data/
+*.csv
+output*/
+*.pkl
+card_predictions.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+.DS_Store
